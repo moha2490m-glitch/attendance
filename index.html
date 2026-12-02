@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>لوحة حضور الطلاب</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
+<style>
+  :root{--bg:#f5f6f8;--card:#fff;--ink:#1c2430;--mut:#6b7686;--pri:#1b6ef3;--ok:#16a34a;--bad:#dc2626;--bd:#e2e6ec}
+  *{box-sizing:border-box} body{margin:0;font-family:Tahoma,Arial,sans-serif;background:var(--bg);color:var(--ink)}
+  header{background:var(--card);border-bottom:1px solid var(--bd);padding:10px 16px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  header h1{font-size:18px;margin:0 0 0 12px}
+  main{max-width:1000px;margin:16px auto;padding:0 12px}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;margin-bottom:14px}
+  button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--bd);background:#fff;cursor:pointer}
+  button.p{background:var(--pri);color:#fff;border-color:var(--pri)} button.d{color:var(--bad)}
+  input,textarea,select{font:inherit;padding:8px;border:1px solid var(--bd);border-radius:8px;width:100%}
+  label{display:block;font-size:13px;color:var(--mut);margin:8px 0 4px}
+  .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+  table{width:100%;border-collapse:collapse;font-size:14px} th,td{border-bottom:1px solid var(--bd);padding:7px;text-align:right}
+  th{background:#fafbfc}.ok{color:var(--ok)}.bad{color:var(--bad)}.mut{color:var(--mut)}
+  #qr{width:min(70vw,420px);margin:auto} #qr svg{width:100%;height:auto}
+  .big{font-size:34px;font-weight:bold;text-align:center}
+  .pins{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px}
+  .pin{border:1px dashed #999;padding:8px;border-radius:8px;font-size:13px}.pin b{font-size:20px;letter-spacing:2px}
+  [hidden]{display:none!important}
+  #printHead{display:none}
+  @media print{
+    header,.noprint,.tab:not(.printing){display:none!important} body{background:#fff}
+    .card{border:none;padding:0} #printHead{display:block;margin-bottom:10px}
+    tr{page-break-inside:avoid}
+  }
+</style>
+</head>
+<body>
+
+<div id="login" style="max-width:360px;margin:60px auto" class="card">
+  <h2>دخول المشرف</h2>
+  <label>البريد الإلكتروني</label><input id="em" type="email" dir="ltr">
+  <label>كلمة المرور</label><input id="pw" type="password" dir="ltr">
+  <p id="lerr" class="bad"></p>
+  <button class="p" onclick="doLogin()" style="width:100%">دخول</button>
+</div>
+
+<div id="app" hidden>
+<header class="noprint">
+  <h1>نظام الحضور الذكي</h1>
+  <button onclick="tab('sessions')">الجلسات</button>
+  <button onclick="tab('students')">الطلاب</button>
+  <button onclick="tab('report')">التقارير</button>
+  <button onclick="tab('audit')">سجل المحاولات</button>
+  <button class="d" onclick="sb.auth.signOut().then(()=>location.reload())">خروج</button>
+</header>
+<main>
+
+<!-- الجلسات -->
+<section id="t-sessions" class="tab">
+  <div class="card noprint" id="newSession">
+    <h3>جلسة جديدة</h3>
+    <div class="row">
+      <div><label>المادة / المحاضرة</label><input id="course"></div>
+      <div><label>المدة (دقيقة)</label><input id="mins" type="number" value="20"></div>
+      <div><label>نطاق القاعة (متر)</label><input id="rad" type="number" value="60"></div>
+    </div>
+    <div class="row">
+      <div><label>خط العرض</label><input id="lat" dir="ltr"></div>
+      <div><label>خط الطول</label><input id="lng" dir="ltr"></div>
+      <div><label>&nbsp;</label><button onclick="useLoc()" style="width:100%">📍 استخدم موقعي الحالي (داخل القاعة)</button></div>
+    </div>
+    <p><button class="p" onclick="startSession()">بدء الجلسة وعرض الرمز</button></p>
+    <p id="serr" class="bad"></p>
+  </div>
+
+  <div id="live" hidden>
+    <div class="card" style="text-align:center">
+      <h2 id="liveTitle"></h2>
+      <div id="qr"></div>
+      <p class="mut">الرمز يتغير تلقائياً كل 10 ثوانٍ — اعرضه على الشاشة</p>
+      <div class="big"><span id="cnt">0</span> / <span id="tot">0</span> حاضر</div>
+      <p class="noprint"><button class="d" onclick="closeSession()">إنهاء الجلسة</button>
+      <button onclick="leaveLive()">رجوع</button></p>
+    </div>
+    <div class="card"><table><thead><tr><th>#</th><th>الرقم</th><th>الاسم</th><th>الوقت</th><th>البعد (م)</th></tr></thead><tbody id="liveRows"></tbody></table></div>
+  </div>
+</section>
+
+<!-- الطلاب -->
+<section id="t-students" class="tab" hidden>
+  <div class="card noprint">
+    <h3>استيراد الطلاب</h3>
+    <p class="mut">سطر لكل طالب: الرقم الجامعي،الاسم</p>
+    <textarea id="csv" rows="5" placeholder="1001,أحمد محمد&#10;1002,سارة علي"></textarea>
+    <p><button class="p" onclick="importStudents()">استيراد</button>
+    <button onclick="issueAll()">توليد أرقام تفعيل لغير المفعّلين</button></p>
+  </div>
+  <div id="pinsBox" class="card" hidden>
+    <h3>بطاقات التفعيل <button class="noprint" onclick="window.print()">طباعة</button></h3>
+    <p class="mut noprint">سلّم كل طالب رقمه داخل القاعة بعد التحقق من بطاقته. الرقم يعمل مرة واحدة.</p>
+    <div class="pins" id="pins"></div>
+  </div>
+  <div class="card noprint"><table><thead><tr><th>الرقم</th><th>الاسم</th><th>الحالة</th><th></th></tr></thead><tbody id="stRows"></tbody></table></div>
+</section>
+
+<!-- التقارير -->
+<section id="t-report" class="tab" hidden>
+  <div class="card noprint">
+    <label>اختر الجلسة</label><select id="repSel"></select>
+    <p><button class="p" onclick="loadReport()">عرض التقرير</button>
+    <button onclick="window.print()">طباعة / حفظ PDF</button></p>
+    <p class="mut">في نافذة الطباعة اختر «حفظ كـ PDF».</p>
+  </div>
+  <div class="card" id="reportBox"></div>
+</section>
+
+<!-- سجل المحاولات -->
+<section id="t-audit" class="tab" hidden>
+  <div class="card"><h3>آخر 200 محاولة (المرفوضة تظهر بالأحمر)</h3>
+  <table><thead><tr><th>الوقت</th><th>النتيجة</th><th>السبب</th><th>الجهاز</th><th>IP</th></tr></thead><tbody id="auRows"></tbody></table></div>
+</section>
+</main>
+</div>
+
+<script>
+// ===== إعداد: ضع بيانات مشروعك من Supabase > Project Settings > API =====
+const SUPABASE_URL = 'https://YOUR-PROJECT.supabase.co';
+const ANON_KEY     = 'YOUR-ANON-KEY';
+// =========================================================================
+const sb = supabase.createClient(SUPABASE_URL, ANON_KEY);
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = d => new Date(d).toLocaleString('ar-EG',{dateStyle:'short',timeStyle:'medium'});
+let cur = null, timers = [];
+
+async function doLogin(){
+  const {error} = await sb.auth.signInWithPassword({email:$('#em').value, password:$('#pw').value});
+  if(error){ $('#lerr').textContent='بيانات الدخول غير صحيحة'; return; }
+  init();
+}
+async function init(){
+  const {data} = await sb.auth.getSession();
+  if(!data.session) return;
+  $('#login').hidden = true; $('#app').hidden = false; tab('sessions');
+}
+function tab(n){
+  document.querySelectorAll('.tab').forEach(e=>{e.hidden = e.id!=='t-'+n; e.classList.toggle('printing', e.id==='t-'+n && (n==='report'||n==='students'));});
+  if(n==='students') loadStudents(); if(n==='report') loadSessionsSel(); if(n==='audit') loadAudit();
+}
+
+// ---------- الجلسات ----------
+function useLoc(){
+  navigator.geolocation.getCurrentPosition(p=>{$('#lat').value=p.coords.latitude;$('#lng').value=p.coords.longitude;},
+   ()=>alert('تعذّر تحديد الموقع. أدخله يدوياً أو افتح الصفحة عبر https'),{enableHighAccuracy:true});
+}
+async function startSession(){
+  $('#serr').textContent='';
+  const lat=parseFloat($('#lat').value), lng=parseFloat($('#lng').value);
+  if(!$('#course').value||isNaN(lat)||isNaN(lng)){ $('#serr').textContent='أكمل المادة والموقع'; return; }
+  const ends = new Date(Date.now()+ (+$('#mins').value||20)*60000).toISOString();
+  const {data,error} = await sb.from('sessions').insert({course:$('#course').value,lat,lng,radius_m:+$('#rad').value||60,ends_at:ends}).select().single();
+  if(error){ $('#serr').textContent=error.message; return; }
+  openLive(data);
+}
+function openLive(s){
+  cur=s; $('#newSession').hidden=true; $('#live').hidden=false;
+  $('#liveTitle').textContent=s.course;
+  stopTimers(); refreshQR(); refreshLive();
+  timers.push(setInterval(refreshQR,10000), setInterval(refreshLive,5000));
+}
+function stopTimers(){ timers.forEach(clearInterval); timers=[]; }
+function leaveLive(){ stopTimers(); $('#live').hidden=true; $('#newSession').hidden=false; }
+async function refreshQR(){
+  const {data,error} = await sb.functions.invoke('qr-token',{body:{session_id:cur.id}});
+  if(error||!data?.token){ $('#qr').innerHTML='<p class="bad">الجلسة منتهية</p>'; return; }
+  const q = qrcode(0,'M'); q.addData(data.token); q.make(); $('#qr').innerHTML = q.createSvgTag({scalable:true});
+}
+async function refreshLive(){
+  const [{data:rows},{count}] = await Promise.all([
+    sb.from('attendance').select('checked_at,distance_m,students(student_no,full_name)').eq('session_id',cur.id).order('checked_at'),
+    sb.from('students').select('id',{count:'exact',head:true})]);
+  $('#cnt').textContent=rows?.length||0; $('#tot').textContent=count||0;
+  $('#liveRows').innerHTML=(rows||[]).map((r,i)=>`<tr><td>${i+1}</td><td>${esc(r.students.student_no)}</td><td>${esc(r.students.full_name)}</td><td>${fmt(r.checked_at)}</td><td>${Math.round(r.distance_m)}</td></tr>`).join('');
+}
+async function closeSession(){
+  if(!confirm('إنهاء الجلسة؟ لن يُقبل أي تسجيل بعدها.')) return;
+  await sb.from('sessions').update({closed:true}).eq('id',cur.id); leaveLive();
+}
+
+// ---------- الطلاب ----------
+async function sha256(s){ const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join(''); }
+function genPin(){ const a=new Uint32Array(1); crypto.getRandomValues(a); return String(10000000 + a[0]%90000000); }
+async function importStudents(){
+  const rows=$('#csv').value.split('\n').map(l=>l.split(/[,،\t]/).map(x=>x.trim())).filter(r=>r[0]&&r[1]).map(r=>({student_no:r[0],full_name:r[1]}));
+  if(!rows.length) return alert('لا توجد بيانات');
+  const {error}=await sb.from('students').upsert(rows,{onConflict:'student_no',ignoreDuplicates:false});
+  if(error) return alert(error.message); $('#csv').value=''; loadStudents();
+}
+async function loadStudents(){
+  const {data}=await sb.from('students').select('id,student_no,full_name,device_pubkey,pin_hash,pin_attempts').order('student_no');
+  $('#stRows').innerHTML=(data||[]).map(s=>`<tr><td>${esc(s.student_no)}</td><td>${esc(s.full_name)}</td>
+   <td>${s.device_pubkey?'<span class="ok">مفعّل</span>':s.pin_hash?'<span class="mut">بانتظار التفعيل'+(s.pin_attempts>=5?' (مقفل)':'')+'</span>':'<span class="bad">بلا رقم تفعيل</span>'}</td>
+   <td><button onclick="resetDevice('${s.id}')">إعادة تعيين الجهاز</button></td></tr>`).join('');
+}
+async function issue(list){
+  const out=[];
+  for(const s of list){ const pin=genPin(); await sb.from('students').update({pin_hash:await sha256(pin),pin_attempts:0,device_pubkey:null,device_id:null,enrolled_at:null}).eq('id',s.id); out.push({...s,pin}); }
+  $('#pinsBox').hidden=false;
+  $('#pins').innerHTML=out.map(s=>`<div class="pin">${esc(s.full_name)}<br>الرقم: ${esc(s.student_no)}<br>رقم التفعيل: <b>${s.pin}</b></div>`).join('');
+  loadStudents();
+}
+async function issueAll(){
+  const {data}=await sb.from('students').select('id,student_no,full_name').is('device_pubkey',null);
+  if(!data?.length) return alert('كل الطلاب مفعّلون'); await issue(data);
+}
+async function resetDevice(id){
+  if(!confirm('سيُفصل الجهاز الحالي ويُصدر رقم تفعيل جديد. متابعة؟')) return;
+  const {data}=await sb.from('students').select('id,student_no,full_name').eq('id',id); await issue(data);
+}
+
+// ---------- التقارير ----------
+async function loadSessionsSel(){
+  const {data}=await sb.from('sessions').select('id,course,starts_at').order('starts_at',{ascending:false}).limit(100);
+  $('#repSel').innerHTML=(data||[]).map(s=>`<option value="${s.id}">${esc(s.course)} — ${fmt(s.starts_at)}</option>`).join('');
+}
+async function loadReport(){
+  const id=$('#repSel').value; if(!id) return;
+  const [{data:s},{data:st},{data:at}] = await Promise.all([
+    sb.from('sessions').select('course,starts_at').eq('id',id).single(),
+    sb.from('students').select('id,student_no,full_name').order('student_no'),
+    sb.from('attendance').select('student_id,checked_at').eq('session_id',id)]);
+  const m=new Map((at||[]).map(a=>[a.student_id,a.checked_at]));
+  const pres=(st||[]).filter(x=>m.has(x.id)).length;
+  $('#reportBox').innerHTML=`<div id="printHead" style="display:block"><h2>تقرير الحضور — ${esc(s.course)}</h2>
+   <p>التاريخ: ${fmt(s.starts_at)} | الحضور: ${pres} | الغياب: ${st.length-pres} | الإجمالي: ${st.length} (${st.length?Math.round(pres/st.length*100):0}%)</p></div>
+   <table><thead><tr><th>#</th><th>الرقم</th><th>الاسم</th><th>الحالة</th><th>وقت التسجيل</th></tr></thead><tbody>${
+   st.map((x,i)=>`<tr><td>${i+1}</td><td>${esc(x.student_no)}</td><td>${esc(x.full_name)}</td>
+   <td class="${m.has(x.id)?'ok':'bad'}">${m.has(x.id)?'حاضر':'غائب'}</td><td>${m.has(x.id)?fmt(m.get(x.id)):'—'}</td></tr>`).join('')}</tbody></table>`;
+}
+
+// ---------- السجل ----------
+async function loadAudit(){
+  const {data}=await sb.from('audit_log').select('*').order('at',{ascending:false}).limit(200);
+  $('#auRows').innerHTML=(data||[]).map(r=>`<tr class="${r.ok?'':'bad'}"><td>${fmt(r.at)}</td><td>${r.ok?'✓':'✗'}</td><td>${esc(r.reason)}</td><td dir="ltr">${esc((r.device_id||'').slice(0,10))}</td><td dir="ltr">${esc(r.ip)}</td></tr>`).join('');
+}
+init();
+</script>
+</body>
+</html>
