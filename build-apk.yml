@@ -1,0 +1,605 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Create Flutter project
+        run: flutter create --platforms=android --org com.attendance --project-name student_app app
+
+      - name: Write app sources
+        working-directory: app
+        run: |
+          rm -rf test
+          cat > pubspec.yaml <<'EOF_PUBSPEC'
+          name: student_app
+          description: Student attendance app
+          publish_to: 'none'
+          version: 1.0.0+1
+
+          environment:
+            sdk: '>=3.7.0 <4.0.0'
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            http: ^1.2.0
+            geolocator: ^14.0.2
+            mobile_scanner: ^7.0.0
+            shared_preferences: ^2.3.0
+
+          flutter:
+            uses-material-design: true
+          EOF_PUBSPEC
+          cat > lib/main.dart <<'EOF_MAIN'
+          import 'dart:convert';
+
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:geolocator/geolocator.dart';
+          import 'package:http/http.dart' as http;
+          import 'package:mobile_scanner/mobile_scanner.dart';
+          import 'package:shared_preferences/shared_preferences.dart';
+
+          const kApi = 'https://owqwbulzjhjjmlgkamxu.supabase.co/functions/v1';
+          const _ch = MethodChannel('attendance/keystore');
+          final _tokenRe = RegExp(r'^[0-9a-f-]{36}\.\d+\.[0-9a-f]{24}$');
+
+          void main() => runApp(const App());
+
+          class App extends StatelessWidget {
+            const App({super.key});
+
+            @override
+            Widget build(BuildContext context) => MaterialApp(
+                  title: 'حضوري',
+                  debugShowCheckedModeBanner: false,
+                  theme: ThemeData(
+                    useMaterial3: true,
+                    colorSchemeSeed: const Color(0xFF1B6EF3),
+                  ),
+                  builder: (c, w) =>
+                      Directionality(textDirection: TextDirection.rtl, child: w!),
+                  home: const Boot(),
+                );
+          }
+
+          Future<Map<String, dynamic>> post(String fn, Map<String, dynamic> body) async {
+            try {
+              final r = await http
+                  .post(
+                    Uri.parse('$kApi/$fn'),
+                    headers: {'Content-Type': 'application/json'},
+                    body: jsonEncode(body),
+                  )
+                  .timeout(const Duration(seconds: 20));
+              final d = jsonDecode(utf8.decode(r.bodyBytes));
+              if (d is Map<String, dynamic>) return d;
+              return {'ok': false, 'message': 'رد غير متوقع من الخادم'};
+            } catch (_) {
+              return {'ok': false, 'message': 'تعذّر الاتصال بالخادم. تحقق من الإنترنت'};
+            }
+          }
+
+          class Boot extends StatefulWidget {
+            const Boot({super.key});
+
+            @override
+            State<Boot> createState() => _BootState();
+          }
+
+          class _BootState extends State<Boot> {
+            SharedPreferences? p;
+
+            @override
+            void initState() {
+              super.initState();
+              SharedPreferences.getInstance().then((v) {
+                if (mounted) setState(() => p = v);
+              });
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final prefs = p;
+              if (prefs == null) {
+                return const Scaffold(body: Center(child: CircularProgressIndicator()));
+              }
+              return prefs.getString('no') == null ? Enroll(p: prefs) : Home(p: prefs);
+            }
+          }
+
+          class Enroll extends StatefulWidget {
+            final SharedPreferences p;
+            const Enroll({super.key, required this.p});
+
+            @override
+            State<Enroll> createState() => _EnrollState();
+          }
+
+          class _EnrollState extends State<Enroll> {
+            final no = TextEditingController();
+            final pin = TextEditingController();
+            bool busy = false;
+            String? err;
+
+            Future<void> go() async {
+              final n = no.text.trim();
+              final pn = pin.text.trim();
+              if (n.isEmpty || pn.isEmpty) {
+                setState(() => err = 'أدخل الرقم الجامعي ورقم التفعيل');
+                return;
+              }
+              setState(() {
+                busy = true;
+                err = null;
+              });
+              try {
+                final id = await _ch.invokeMethod<String>('deviceId') ?? '';
+                await _ch.invokeMethod('resetKey');
+                final pub = await _ch.invokeMethod<String>('publicKey');
+                final r = await post('enroll', {
+                  'student_no': n,
+                  'pin': pn,
+                  'device_id': id,
+                  'pubkey': pub,
+                });
+                if (r['ok'] == true) {
+                  await widget.p.setString('no', n);
+                  await widget.p.setString('name', (r['full_name'] ?? '').toString());
+                  if (!mounted) return;
+                  Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(builder: (_) => Home(p: widget.p)),
+                  );
+                  return;
+                }
+                setState(() => err = (r['message'] ?? 'فشل التفعيل').toString());
+              } on PlatformException {
+                setState(() => err =
+                    'فعّل بصمة الإصبع (أو قفل الشاشة) في إعدادات الجوال ثم أعد المحاولة');
+              } finally {
+                if (mounted) setState(() => busy = false);
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) => Scaffold(
+                  appBar: AppBar(title: const Text('تفعيل الحساب')),
+                  body: ListView(
+                    padding: const EdgeInsets.all(20),
+                    children: [
+                      const Text(
+                        'أدخل رقمك الجامعي ورقم التفعيل الذي سلّمه لك المشرف. هذه الخطوة تُنفّذ مرة واحدة فقط وتربط هذا الجوال بحسابك.',
+                        style: TextStyle(fontSize: 15, height: 1.6),
+                      ),
+                      const SizedBox(height: 20),
+                      TextField(
+                        controller: no,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'الرقم الجامعي',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      TextField(
+                        controller: pin,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'رقم التفعيل',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                      if (err != null) ...[
+                        const SizedBox(height: 12),
+                        Text(err!, style: const TextStyle(color: Colors.red)),
+                      ],
+                      const SizedBox(height: 20),
+                      FilledButton(
+                        onPressed: busy ? null : go,
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: busy
+                              ? const SizedBox(
+                                  height: 20,
+                                  width: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Text('تفعيل', style: TextStyle(fontSize: 17)),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+          }
+
+          class Home extends StatelessWidget {
+            final SharedPreferences p;
+            const Home({super.key, required this.p});
+
+            @override
+            Widget build(BuildContext context) => Scaffold(
+                  appBar: AppBar(title: const Text('تسجيل الحضور')),
+                  body: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          p.getString('name') ?? '',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'الرقم الجامعي: ${p.getString('no')}',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 16, color: Colors.grey),
+                        ),
+                        const SizedBox(height: 40),
+                        FilledButton.icon(
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => Scan(no: p.getString('no')!),
+                            ),
+                          ),
+                          icon: const Icon(Icons.qr_code_scanner, size: 28),
+                          label: const Padding(
+                            padding: EdgeInsets.all(14),
+                            child: Text('امسح رمز الحضور', style: TextStyle(fontSize: 18)),
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'تأكد من تفعيل الموقع (GPS) وأنك داخل القاعة.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.grey),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+          }
+
+          class Scan extends StatefulWidget {
+            final String no;
+            const Scan({super.key, required this.no});
+
+            @override
+            State<Scan> createState() => _ScanState();
+          }
+
+          class _ScanState extends State<Scan> {
+            static const _idle = 'وجّه الكاميرا نحو الرمز على الشاشة';
+            late Future<Object> pos;
+            bool busy = false;
+            String status = _idle;
+
+            @override
+            void initState() {
+              super.initState();
+              pos = _startLocation();
+            }
+
+            Future<Object> _startLocation() =>
+                _getPos().then<Object>((v) => v, onError: (Object e) => e);
+
+            Future<Position> _getPos() async {
+              if (!await Geolocator.isLocationServiceEnabled()) throw 'gps_off';
+              var perm = await Geolocator.checkPermission();
+              if (perm == LocationPermission.denied) {
+                perm = await Geolocator.requestPermission();
+              }
+              if (perm == LocationPermission.denied ||
+                  perm == LocationPermission.deniedForever) {
+                throw 'perm';
+              }
+              return Geolocator.getCurrentPosition(
+                locationSettings: const LocationSettings(
+                  accuracy: LocationAccuracy.best,
+                  timeLimit: Duration(seconds: 25),
+                ),
+              );
+            }
+
+            Future<void> _onDetect(BarcodeCapture cap) async {
+              if (busy) return;
+              String? code;
+              for (final b in cap.barcodes) {
+                final v = b.rawValue;
+                if (v != null && _tokenRe.hasMatch(v)) {
+                  code = v;
+                  break;
+                }
+              }
+              if (code == null) return;
+              busy = true;
+              setState(() => status = 'جارٍ تحديد موقعك…');
+
+              final pr = await pos;
+              if (pr is! Position) {
+                return _finish(
+                  false,
+                  pr == 'gps_off'
+                      ? 'فعّل خدمة الموقع (GPS) ثم حاول مجدداً'
+                      : pr == 'perm'
+                          ? 'اسمح للتطبيق بالوصول إلى الموقع من إعدادات الجوال'
+                          : 'تعذّر تحديد الموقع. حاول مجدداً في مكان مفتوح',
+                );
+              }
+
+              if (mounted) setState(() => status = 'ضع إصبعك على الحساس…');
+              try {
+                final id = await _ch.invokeMethod<String>('deviceId') ?? '';
+                final ts = DateTime.now().millisecondsSinceEpoch;
+                final payload =
+                    '$code|${pr.latitude}|${pr.longitude}|${pr.accuracy}|${pr.isMocked ? 1 : 0}|$ts|$id';
+                final sig = await _ch.invokeMethod<String>('sign', {'payload': payload});
+                if (mounted) setState(() => status = 'جارٍ التسجيل…');
+                final r = await post('check-in', {
+                  'student_no': widget.no,
+                  'payload': payload,
+                  'signature': sig,
+                });
+                await _finish(r['ok'] == true, (r['message'] ?? 'تعذّر التسجيل').toString());
+              } on PlatformException catch (e) {
+                await _finish(
+                  false,
+                  e.code == 'INVALIDATED'
+                      ? 'تغيّرت بصمات الجهاز. اطلب من المشرف إعادة تعيين جهازك'
+                      : e.code == 'AUTH'
+                          ? 'لم يتم التحقق من البصمة. حاول مجدداً'
+                          : 'تعذّر التوقيع: ${e.message}',
+                );
+              }
+            }
+
+            Future<void> _finish(bool ok, String msg) async {
+              if (!mounted) return;
+              await showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (c) => AlertDialog(
+                  icon: Icon(
+                    ok ? Icons.check_circle : Icons.error,
+                    color: ok ? Colors.green : Colors.red,
+                    size: 52,
+                  ),
+                  content: Text(msg, textAlign: TextAlign.center),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(c),
+                      child: const Text('حسناً'),
+                    ),
+                  ],
+                ),
+              );
+              if (!mounted) return;
+              if (ok) {
+                Navigator.pop(context);
+              } else {
+                setState(() {
+                  pos = _startLocation();
+                  status = _idle;
+                  busy = false;
+                });
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) => Scaffold(
+                  appBar: AppBar(title: const Text('مسح الرمز')),
+                  body: Stack(
+                    children: [
+                      MobileScanner(onDetect: _onDetect),
+                      Positioned(
+                        left: 16,
+                        right: 16,
+                        bottom: 32,
+                        child: Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Text(
+                              status,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(fontSize: 16),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+          }
+          EOF_MAIN
+          K=$(find android/app/src/main -name MainActivity.kt | head -n 1)
+          cat > "$K" <<'EOF_KOTLIN'
+          package com.attendance.student_app
+
+          import android.annotation.SuppressLint
+          import android.os.Build
+          import android.provider.Settings
+          import android.security.keystore.KeyGenParameterSpec
+          import android.security.keystore.KeyPermanentlyInvalidatedException
+          import android.security.keystore.KeyProperties
+          import android.util.Base64
+          import androidx.biometric.BiometricManager
+          import androidx.biometric.BiometricPrompt
+          import androidx.core.content.ContextCompat
+          import io.flutter.embedding.android.FlutterFragmentActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+          import java.security.KeyPairGenerator
+          import java.security.KeyStore
+          import java.security.PrivateKey
+          import java.security.Signature
+          import java.security.spec.ECGenParameterSpec
+
+          @SuppressLint("NewApi")
+          class MainActivity : FlutterFragmentActivity() {
+              private val alias = "attendance_key"
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "attendance/keystore")
+                      .setMethodCallHandler { call, result ->
+                          try {
+                              when (call.method) {
+                                  "deviceId" -> result.success(
+                                      Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+                                  )
+                                  "resetKey" -> {
+                                      val ks = keyStore()
+                                      if (ks.containsAlias(alias)) ks.deleteEntry(alias)
+                                      result.success(true)
+                                  }
+                                  "publicKey" -> {
+                                      ensureKey()
+                                      val pub = keyStore().getCertificate(alias).publicKey.encoded
+                                      result.success(Base64.encodeToString(pub, Base64.NO_WRAP))
+                                  }
+                                  "sign" -> sign(call.argument<String>("payload") ?: "", result)
+                                  else -> result.notImplemented()
+                              }
+                          } catch (e: Exception) {
+                              result.error("ERR", e.message, null)
+                          }
+                      }
+              }
+
+              private fun keyStore(): KeyStore =
+                  KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+              private fun ensureKey() {
+                  if (keyStore().containsAlias(alias)) return
+                  val b = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                      .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                      .setDigests(KeyProperties.DIGEST_SHA256)
+                      .setUserAuthenticationRequired(true)
+                      .setInvalidatedByBiometricEnrollment(true)
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      b.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
+                  } else {
+                      b.setUserAuthenticationValidityDurationSeconds(-1)
+                  }
+                  val g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+                  g.initialize(b.build())
+                  g.generateKeyPair()
+              }
+
+              private fun sign(payload: String, result: MethodChannel.Result) {
+                  val key = keyStore().getKey(alias, null) as? PrivateKey
+                  if (key == null) {
+                      result.error("ERR", "no key", null)
+                      return
+                  }
+                  val sig = Signature.getInstance("SHA256withECDSA")
+                  try {
+                      sig.initSign(key)
+                  } catch (e: KeyPermanentlyInvalidatedException) {
+                      result.error("INVALIDATED", "key invalidated", null)
+                      return
+                  }
+                  val info = BiometricPrompt.PromptInfo.Builder()
+                      .setTitle("تأكيد الهوية")
+                      .setSubtitle("ضع إصبعك لتسجيل حضورك")
+                      .setNegativeButtonText("إلغاء")
+                      .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                      .build()
+                  val prompt = BiometricPrompt(
+                      this,
+                      ContextCompat.getMainExecutor(this),
+                      object : BiometricPrompt.AuthenticationCallback() {
+                          override fun onAuthenticationSucceeded(r: BiometricPrompt.AuthenticationResult) {
+                              try {
+                                  val s = r.cryptoObject!!.signature!!
+                                  s.update(payload.toByteArray(Charsets.UTF_8))
+                                  result.success(Base64.encodeToString(derToRaw(s.sign()), Base64.NO_WRAP))
+                              } catch (e: Exception) {
+                                  result.error("SIGN", e.message, null)
+                              }
+                          }
+
+                          override fun onAuthenticationError(code: Int, msg: CharSequence) {
+                              result.error("AUTH", msg.toString(), null)
+                          }
+                      }
+                  )
+                  prompt.authenticate(info, BiometricPrompt.CryptoObject(sig))
+              }
+
+              // يحوّل توقيع DER إلى صيغة raw (r||s) بطول 64 بايت
+              private fun derToRaw(der: ByteArray): ByteArray {
+                  var i = 2
+                  if ((der[1].toInt() and 0x80) != 0) i = 2 + (der[1].toInt() and 0x7f)
+                  val rl = der[i + 1].toInt() and 0xff
+                  val r = der.copyOfRange(i + 2, i + 2 + rl)
+                  i += 2 + rl
+                  val sl = der[i + 1].toInt() and 0xff
+                  val s = der.copyOfRange(i + 2, i + 2 + sl)
+                  return fix32(r) + fix32(s)
+              }
+
+              private fun fix32(x: ByteArray): ByteArray {
+                  val t = x.dropWhile { it.toInt() == 0 }.toByteArray()
+                  val o = ByteArray(32)
+                  System.arraycopy(t, 0, o, 32 - t.size, t.size)
+                  return o
+              }
+          }
+          EOF_KOTLIN
+
+      - name: Patch Android project
+        working-directory: app
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/><uses-permission android:name="android.permission.CAMERA"/><uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/><uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/><uses-permission android:name="android.permission.USE_BIOMETRIC"/><application#' "$M"
+          for f in android/app/src/main/res/values/styles.xml android/app/src/main/res/values-night/styles.xml; do
+            if [ -f "$f" ]; then
+              sed -i -e 's#@android:style/Theme.Light.NoTitleBar#@style/Theme.AppCompat.Light.NoActionBar#g' -e 's#@android:style/Theme.Black.NoTitleBar#@style/Theme.AppCompat.NoActionBar#g' "$f"
+            fi
+          done
+          for g in android/app/build.gradle.kts android/app/build.gradle; do
+            if [ -f "$g" ]; then
+              sed -i -e 's/minSdk = flutter.minSdkVersion/minSdk = 26/' -e 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 26/' "$g"
+            fi
+          done
+          if [ -f android/app/build.gradle.kts ]; then
+            printf '\ndependencies {\n    implementation("androidx.biometric:biometric:1.1.0")\n}\n' >> android/app/build.gradle.kts
+          else
+            printf "\ndependencies {\n    implementation 'androidx.biometric:biometric:1.1.0'\n}\n" >> android/app/build.gradle
+          fi
+
+      - name: Build APK
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+
+      - name: Publish APK to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-latest
+          name: Attendance app (APK)
+          files: app/build/app/outputs/flutter-apk/app-release.apk
